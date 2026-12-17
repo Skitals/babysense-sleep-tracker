@@ -1,6 +1,17 @@
 # Babysense Local Sleep Tracker
 
+> [!CAUTION]
+> **IMPORTANT SAFETY & LEGAL DISCLAIMER — READ BEFORE INSTALLING**
+>
+> This project is **unofficial, experimental, third-party software** and is **not affiliated with, endorsed by, or supported by Babysense / Hisense Ltd.**
+>
+> - **Not a medical or safety device:** This software is provided strictly for informational and personal tracking purposes. It is **not** a medical device and **must never be used as a replacement for physically monitoring your child**, direct adult supervision, or recommended safe sleep practices.
+> - **May affect device operation & alerts:** Installing modifications on the Babysense Hub (including disabling official OTA updates and running additional local services) can affect device stability, Bluetooth connectivity, battery/resource usage, and the hub's ability to trigger or deliver alarms and push notifications.
+> - **No warranty & assumption of risk:** This software is provided **"AS IS"**, without warranty of any kind, express or implied. Modifying your device may void your manufacturer warranty. By installing or using this software, you assume all risk and responsibility, and the authors and contributors shall not be liable for any injury, loss, missed alert, or damage arising from its use.
+
 Turn your Babysense Hub (Banana Pi M2 Zero) into a **100% local, privacy-friendly baby sleep, breathing, and heart rate tracker** — while keeping normal Babysense hub operation intact.
+
+![Babysense Local Sleep Tracker — Overnight Sleep Summary](docs/sleep-summary-screenshot.jpg)
 
 ## Features
 - **Live Monitor**: Real-time sleep state (`Asleep` / `Awake` / `Crib Empty`), raw motion waveform, breathing rate (RPM) and heart rate (BPM) via zero-dependency DSP — works even while the Babysense alarm is in **Standby**.
