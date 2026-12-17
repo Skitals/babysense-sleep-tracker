@@ -1,0 +1,17 @@
+{
+  "name": "Babysense Sleep Tracker",
+  "short_name": "Babysense",
+  "description": "Local baby sleep, breathing, and heart rate tracker",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b101b",
+  "theme_color": "#0b101b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

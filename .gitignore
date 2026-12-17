@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+dist/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+certs/
+.prev_release/
+.update_staging/
+.ota_last_result.json
+ota_repo.txt

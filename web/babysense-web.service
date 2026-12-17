@@ -1,0 +1,19 @@
+[Unit]
+Description=Babysense Local Live Web Dashboard
+After=network-online.target hub.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pi/babysense-web
+ExecStart=/usr/local/bin/python3 /home/pi/babysense-web/server.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=5
+MemoryAccounting=true
+MemoryLimit=120M
+Environment=PYTHONUNBUFFERED=1
+Environment=BABYSENSE_WEB_PORT=80
+
+[Install]
+WantedBy=multi-user.target
