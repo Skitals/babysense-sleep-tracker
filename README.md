@@ -1,5 +1,9 @@
 # Babysense Local Sleep Tracker
 
+<p align="center">
+  <img src="docs/babysense-device.jpg" alt="Babysense Smart Breathing Monitor & Hub" width="360" />
+</p>
+
 > [!CAUTION]
 > **IMPORTANT SAFETY & LEGAL DISCLAIMER — READ BEFORE INSTALLING**
 >
