@@ -754,8 +754,8 @@
       <div class="settings-grid">
         <div class="field">
           <label for="cfg_crib_detect_sec">Crib Placement Detect Delay (seconds)</label>
-          <input type="number" id="cfg_crib_detect_sec" min="2" max="120" />
-          <small>Continuous Sensing time required before starting a session (avoids accidental taps).</small>
+          <input type="number" id="cfg_crib_detect_sec" min="5" max="180" />
+          <small>Continuous sensing time required before starting a session (default 30s; ignores footsteps/bumps).</small>
         </div>
         <div class="field">
           <label for="cfg_onset_window_sec">Sleep Onset Calm Window (seconds)</label>

@@ -23,12 +23,14 @@ from typing import Callable, Optional
 DEFAULT_DB_PATH = Path("/home/pi/babysense-web/sleep.db")
 
 DEFAULT_SETTINGS = {
-    "crib_detect_sec": 10,             # Seconds of high-rate sensing before starting a session
+    "crib_detect_sec": 30,             # Continuous sensing seconds before starting a session (ignores brief bumps)
     "onset_window_sec": 180,           # Calm window to detect initial sleep onset (3 min)
     "awake_window_sec": 60,            # Active window to detect wakeup from sleep (1 min)
     "resleep_window_sec": 120,         # Calm window to return from awake -> asleep (2 min)
     "removal_grace_sec": 75,           # Seconds of low-rate standby/no-signal before ending session
     "min_session_sec": 60,             # Sessions shorter than this are discarded on end
+    "min_awake_only_session_sec": 600, # Discard <10m auto-crib sessions where baby never fell asleep
+    "min_presence_variance": 1000.0,   # Min ADC variance in Standby to count as baby present (empty pad ~10-600)
     "motion_sleep_threshold": 220000.0,  # Max ADC variance considered calm/asleep (position-tolerant)
     "motion_awake_threshold": 600000.0,  # Variance strongly indicating movement/awake
     "auto_rate_stream": False,          # Only needed for native rates in Alarm-ON mode; DSP works in Standby without it
@@ -114,6 +116,7 @@ class SleepTracker:
         self.fell_asleep_at: Optional[float] = None
         self.last_sensing_at: Optional[float] = None
         self.sensing_candidate_since: Optional[float] = None
+        self._last_candidate_ts: Optional[float] = None
         self.non_sensing_since: Optional[float] = None
 
         # Accumulators for current active session
@@ -359,15 +362,16 @@ class SleepTracker:
         mean_val: Optional[float] = None,
         variance: Optional[float] = None,
     ) -> bool:
-        # Babysense automatically switches to High sample rate (sample_rate == 1, ~1 Hz)
-        # with active ADC readout when baby is in the crib, even when power_state == 2 (Standby).
-        # Empty crib drops to sample_rate == 0 (~41s) with mean=0, variance=0.
+        # Power state 3 = explicit Sensing (alarm ON)
         if power_state == 3:
             return True
+        # In Standby (alarm OFF), Babysense switches to sample_rate == 1 (~1 Hz) when a baby is in the crib,
+        # but ambient footsteps/vibrations can also wake it briefly while empty (dropping to var ~10-600 even
+        # though mean_val stays ~13,000). A real baby breathing always produces variance >= ~5,000, so requiring
+        # variance >= min_presence_variance (default 1000) cleanly rejects silent/empty pads.
         if sample_rate == 1 and ts_code != 3:
-            if (isinstance(mean_val, (int, float)) and mean_val > 0) or (
-                isinstance(variance, (int, float)) and variance > 0
-            ):
+            min_var = float(self.settings.get("min_presence_variance", 1000.0))
+            if isinstance(variance, (int, float)) and variance >= min_var:
                 return True
         return False
 
@@ -391,17 +395,24 @@ class SleepTracker:
         if self.active_session_id is None:
             # Currently EMPTY CRIB
             if sensing:
-                if self.sensing_candidate_since is None:
+                # Reset candidate timer if there was a gap > 10s between sensing samples
+                if (
+                    self.sensing_candidate_since is None
+                    or (self._last_candidate_ts is not None and (ts - self._last_candidate_ts) > 10.0)
+                ):
                     self.sensing_candidate_since = ts
+                self._last_candidate_ts = ts
                 if ts - self.sensing_candidate_since >= self.settings["crib_detect_sec"]:
                     self._start_session(placed_at=self.sensing_candidate_since, battery_pct=battery_pct)
                     self.last_sensing_at = ts
                     self.non_sensing_since = None
+                    self._last_candidate_ts = None
                     self._accumulate_bucket(
                         ts, variance, resp_rpm, hrt_bpm, ts_code, frame_code, battery_pct
                     )
             else:
                 self.sensing_candidate_since = None
+                self._last_candidate_ts = None
             return
 
         # Currently IN ACTIVE SESSION
@@ -745,12 +756,25 @@ class SleepTracker:
             self.conn.execute("DELETE FROM session_points WHERE session_id = ?", (session_id,))
             self.conn.execute("DELETE FROM sleep_sessions WHERE id = ?", (session_id,))
             self.conn.commit()
+            self._invalidate_cache()
             self._emit_event("sleep_session", f"Discarded brief crib session #{session_id} ({int(total_dur)}s)")
             return
 
         m = self._compute_session_metrics(
             session_id, row["placed_at"], row["fell_asleep_at"], removed_at
         )
+        # Discard short auto-crib sessions where baby never fell asleep (e.g. ambient vibration bursts)
+        min_awake_only = float(self.settings.get("min_awake_only_session_sec", 600))
+        if row["fell_asleep_at"] is None and m["total_asleep_sec"] <= 0 and total_dur < min_awake_only:
+            self.conn.execute("DELETE FROM session_points WHERE session_id = ?", (session_id,))
+            self.conn.execute("DELETE FROM sleep_sessions WHERE id = ?", (session_id,))
+            self.conn.commit()
+            self._invalidate_cache()
+            self._emit_event(
+                "sleep_session",
+                f"Discarded no-sleep crib trigger #{session_id} ({int(total_dur)}s, 0s asleep)",
+            )
+            return
         self.conn.execute(
             """
             UPDATE sleep_sessions SET

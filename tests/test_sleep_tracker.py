@@ -346,8 +346,47 @@ def test_manual_naps_and_period_summaries():
               f"daily naps={wk['avg_daily_naps']}, avg nap={wk['avg_nap_duration_sec']/60:.0f}m")
 
 
+def test_empty_crib_vibration_rejection():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "test_vibe.db"
+        pushes = []
+        tracker = SleepTracker(
+            db_path=db,
+            on_push_event=lambda kind, title, body, url: pushes.append((kind, title, body)),
+        )
+        t = 1_700_000_000.0
+
+        # 1. Brief 15s floor bump in Standby, followed by dead-quiet empty pad (mean=13500, var=50)
+        for _ in range(15):
+            tracker.ingest_sample(t, 2, 1, 0, 0, 5_000_000.0, None, None, 80.0, 13500.0)
+            t += 1
+        for _ in range(30):
+            tracker.ingest_sample(t, 2, 1, 0, 0, 50.0, None, None, 80.0, 13500.0)
+            t += 1
+        assert tracker.active_session_id is None, "Brief 15s bump + silent pad must not start a session"
+
+        # 2. Repeated vibration bursts over 3 minutes (never sleeping -> 0s asleep)
+        for _ in range(4):
+            for _ in range(35):
+                tracker.ingest_sample(t, 2, 1, 0, 0, 8_000_000.0, None, None, 80.0, 13500.0)
+                t += 1
+            for _ in range(25):
+                tracker.ingest_sample(t, 2, 1, 0, 0, 40.0, None, None, 80.0, 13500.0)
+                t += 1
+        # Pad drops to empty low-rate standby
+        for _ in range(3):
+            tracker.ingest_sample(t, 2, 0, 0, 0, 0.0, 0.0, 0.0, 80.0, 0.0)
+            t += 40
+
+        assert tracker.active_session_id is None
+        assert tracker.list_sessions() == [], f"Expected zero phantom sessions, got {tracker.list_sessions()}"
+        assert pushes == [], f"Expected zero false push alerts, got {pushes}"
+        print("PASS: empty-crib vibration rejection test OK!")
+
+
 if __name__ == "__main__":
     test_full_sleep_session()
     test_position_invariant_sleep_and_rescore()
     test_push_summary_and_notification_toggles()
     test_manual_naps_and_period_summaries()
+    test_empty_crib_vibration_rejection()
