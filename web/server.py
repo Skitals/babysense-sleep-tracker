@@ -855,6 +855,18 @@ async def handle_end_active_session(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "ended": ended})
 
 
+async def handle_merge_sessions(request: web.Request) -> web.Response:
+    store: TelemetryStore = request.app["store"]
+    try:
+        body = await request.json()
+        ids = body.get("session_ids") or []
+        merged = store.tracker.merge_sessions(ids)
+        store._broadcast_sse("sleep_summary")
+        return web.json_response({"ok": True, "session": merged})
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=400)
+
+
 async def handle_add_manual_nap(request: web.Request) -> web.Response:
     store: TelemetryStore = request.app["store"]
     try:
@@ -1154,6 +1166,7 @@ def create_app(db_path: Path = SLEEP_DB_PATH, ca_cert_path: Path = None, https_e
     app.router.add_post("/api/stream-toggle", handle_stream_toggle)
     app.router.add_get("/api/sessions", handle_list_sessions)
     app.router.add_post("/api/sessions/manual", handle_add_manual_nap)
+    app.router.add_post("/api/sessions/merge", handle_merge_sessions)
     app.router.add_post("/api/sessions/end-active", handle_end_active_session)
     app.router.add_get("/api/sessions/{id}", handle_get_session)
     app.router.add_patch("/api/sessions/{id}", handle_update_session)

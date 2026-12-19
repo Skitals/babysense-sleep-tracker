@@ -384,9 +384,71 @@ def test_empty_crib_vibration_rejection():
         print("PASS: empty-crib vibration rejection test OK!")
 
 
+def test_auto_stitch_and_merge_sessions():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "test_stitch.db"
+        tracker = SleepTracker(db_path=db)
+
+        # 1. Baby sleeps for 6 minutes, then Babysense Standby drops to sample_rate=0 for 10 minutes
+        t = 1_700_000_000.0
+        for _ in range(360):
+            tracker.ingest_sample(t, 2, 1, 0, 0, 20000.0, 26.0, 105.0, 85.0, 13500.0)
+            t += 1
+        assert tracker.phase == "asleep"
+        first_sid = tracker.active_session_id
+
+        # 10 min of empty Standby (sample_rate=0) -> session finalizes, then resumes!
+        for _ in range(15):
+            tracker.ingest_sample(t, 2, 0, 0, 0, 0.0, 0.0, 0.0, 85.0, 0.0)
+            t += 40
+        assert tracker.active_session_id is None
+        assert len(tracker.list_sessions()) == 1
+
+        # Hardware wakes back up into sample_rate=1 -> should auto-stitch back into first_sid!
+        for _ in range(300):
+            tracker.ingest_sample(t, 2, 1, 0, 0, 22000.0, 25.0, 102.0, 84.0, 13500.0)
+            t += 1
+        assert tracker.active_session_id == first_sid, f"Expected auto-stitch to #{first_sid}, got #{tracker.active_session_id}"
+
+        # End session cleanly
+        for _ in range(4):
+            tracker.ingest_sample(t, 2, 0, 0, 0, 0.0, 0.0, 0.0, 84.0, 0.0)
+            t += 40
+        sessions = tracker.list_sessions()
+        assert len(sessions) == 1
+        assert sessions[0]["id"] == first_sid
+        assert sessions[0]["total_asleep_sec"] > 1100  # ~6m + 10m bridged + 5m
+
+        # 2. Test manual merge_sessions() across two separate completed sessions
+        tracker.update_settings({"auto_stitch_gap_sec": 0})
+        t += 3600
+        for _ in range(300):
+            tracker.ingest_sample(t, 2, 1, 0, 0, 18000.0, 25.0, 100.0, 84.0, 13500.0)
+            t += 1
+        for _ in range(4):
+            tracker.ingest_sample(t, 2, 0, 0, 0, 0.0, 0.0, 0.0, 84.0, 0.0)
+            t += 40
+        t += 600  # 10 min gap
+        for _ in range(300):
+            tracker.ingest_sample(t, 2, 1, 0, 0, 21000.0, 26.0, 101.0, 83.0, 13500.0)
+            t += 1
+        for _ in range(4):
+            tracker.ingest_sample(t, 2, 0, 0, 0, 0.0, 0.0, 0.0, 83.0, 0.0)
+            t += 40
+
+        all_s = sorted(tracker.list_sessions(), key=lambda x: x["id"])
+        assert len(all_s) == 3
+        merged = tracker.merge_sessions([all_s[1]["id"], all_s[2]["id"]])
+        assert merged["id"] == all_s[1]["id"]
+        assert merged["total_asleep_sec"] > 1000
+        assert len(tracker.list_sessions()) == 2
+        print("PASS: Standby auto-stitch + manual merge_sessions test OK!")
+
+
 if __name__ == "__main__":
     test_full_sleep_session()
     test_position_invariant_sleep_and_rescore()
     test_push_summary_and_notification_toggles()
     test_manual_naps_and_period_summaries()
     test_empty_crib_vibration_rejection()
+    test_auto_stitch_and_merge_sessions()

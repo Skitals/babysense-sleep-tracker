@@ -778,6 +778,11 @@
           <small>Standby duration before ending the session and generating the Sleep Summary (default 75s).</small>
         </div>
         <div class="field">
+          <label for="cfg_auto_stitch_gap_sec">Auto-Stitch Standby Gap (seconds)</label>
+          <input type="number" id="cfg_auto_stitch_gap_sec" min="0" max="3600" />
+          <small>Automatically continue the previous night/asleep session if sensing resumes within this window (default 900s = 15 min; 0 disables).</small>
+        </div>
+        <div class="field">
           <label for="cfg_min_session_sec">Minimum Session Length (seconds)</label>
           <input type="number" id="cfg_min_session_sec" min="10" max="600" />
           <small>Shorter sessions are automatically discarded as brief tests/pickups (default 60s).</small>
@@ -1844,6 +1849,17 @@ function renderSessionDetail(s) {
   const asleepPct = s.total_in_crib_sec > 0 ? Math.round((s.total_asleep_sec / s.total_in_crib_sec) * 100) : 0;
   const awakePct = Math.max(0, 100 - asleepPct);
 
+  // Offer a 1-click Merge button if another completed crib session ended/started within 2 hours of this one
+  let mergeNeighbor = null;
+  if (s.status === 'completed' && s.source !== 'manual') {
+    mergeNeighbor = sessionsCache.find(o => {
+      if (o.id === s.id || o.status !== 'completed' || o.source === 'manual') return false;
+      const gap1 = Math.abs((s.placed_at || 0) - (o.removed_at || 0));
+      const gap2 = Math.abs((o.placed_at || 0) - (s.removed_at || 0));
+      return Math.min(gap1, gap2) <= 7200;
+    });
+  }
+
   pane.innerHTML = `
     <div class="card" style="margin-bottom:14px;">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:10px;">
@@ -1858,8 +1874,9 @@ function renderSessionDetail(s) {
             &middot; Removed: <strong style="color:var(--text)">${s.removed_at ? fmtTime(s.removed_at) : 'Still in crib'}</strong>
           </div>
         </div>
-        <div style="display:flex;gap:8px;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
           ${s.status === 'active' ? `<button class="btn-primary" onclick="endActiveSession()">End Session</button>` : ''}
+          ${mergeNeighbor ? `<button class="btn-primary" onclick="mergeSessionsUI(${s.id}, ${mergeNeighbor.id})">Merge with #${mergeNeighbor.id}</button>` : ''}
           <button class="btn-danger" onclick="deleteSession(${s.id})">Delete</button>
         </div>
       </div>
@@ -1974,6 +1991,22 @@ async function deleteSession(id) {
   if (!confirm(`Delete sleep session #${id}?`)) return;
   await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
   selectedSessionId = null;
+  loadSessions();
+}
+
+async function mergeSessionsUI(idA, idB) {
+  if (!confirm(`Merge sleep sessions #${idA} and #${idB} into one continuous session?`)) return;
+  const res = await fetch('/api/sessions/merge', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_ids: [idA, idB] }),
+  });
+  const out = await res.json();
+  if (!res.ok || !out.ok) {
+    alert('Merge failed: ' + (out.error || 'unknown error'));
+    return;
+  }
+  selectedSessionId = out.session ? out.session.id : Math.min(idA, idB);
   loadSessions();
 }
 
@@ -2334,7 +2367,7 @@ async function loadSettingsForm() {
     const res = await fetch('/api/settings');
     const cfg = await res.json();
     ['crib_detect_sec','onset_window_sec','awake_window_sec','resleep_window_sec',
-     'removal_grace_sec','min_session_sec','motion_sleep_threshold','motion_awake_threshold'].forEach(k => {
+     'removal_grace_sec','auto_stitch_gap_sec','min_session_sec','motion_sleep_threshold','motion_awake_threshold'].forEach(k => {
       const el = document.getElementById('cfg_' + k);
       if (el && cfg[k] != null) el.value = cfg[k];
     });
@@ -2351,6 +2384,7 @@ async function saveSettings() {
     awake_window_sec: Number(document.getElementById('cfg_awake_window_sec').value),
     resleep_window_sec: Number(document.getElementById('cfg_resleep_window_sec').value),
     removal_grace_sec: Number(document.getElementById('cfg_removal_grace_sec').value),
+    auto_stitch_gap_sec: Number(document.getElementById('cfg_auto_stitch_gap_sec').value),
     min_session_sec: Number(document.getElementById('cfg_min_session_sec').value),
     motion_sleep_threshold: Number(document.getElementById('cfg_motion_sleep_threshold').value),
     motion_awake_threshold: Number(document.getElementById('cfg_motion_awake_threshold').value),

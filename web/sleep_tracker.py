@@ -28,6 +28,7 @@ DEFAULT_SETTINGS = {
     "awake_window_sec": 60,            # Active window to detect wakeup from sleep (1 min)
     "resleep_window_sec": 120,         # Calm window to return from awake -> asleep (2 min)
     "removal_grace_sec": 75,           # Seconds of low-rate standby/no-signal before ending session
+    "auto_stitch_gap_sec": 900,        # Auto-reopen previous night/asleep session if crib sensing resumes within 15m
     "min_session_sec": 60,             # Sessions shorter than this are discarded on end
     "min_awake_only_session_sec": 600, # Discard <10m auto-crib sessions where baby never fell asleep
     "min_presence_variance": 1000.0,   # Min ADC variance in Standby to count as baby present (empty pad ~10-600)
@@ -237,7 +238,7 @@ class SleepTracker:
             if isinstance(default_v, bool):
                 val = bool(v)
             elif isinstance(default_v, int):
-                val = max(1, int(v))
+                val = max(0 if k == "auto_stitch_gap_sec" else 1, int(v))
             elif isinstance(default_v, float):
                 val = max(0.1, float(v))
             elif isinstance(default_v, str):
@@ -460,7 +461,102 @@ class SleepTracker:
             self._flush_bucket(force=True)
             self._end_active_session(removed_at=self.last_sensing_at or ref)
 
+    def _insert_gap_bridge_points(
+        self,
+        session_id: int,
+        gap_start: float,
+        gap_end: float,
+        sleep_state: str,
+        epoch_class: str,
+    ):
+        bucket = max(5, int(self.settings.get("bucket_sec", 15)))
+        t = gap_start + bucket
+        rows = []
+        while t < gap_end - (bucket * 0.5):
+            rows.append((session_id, t, sleep_state, epoch_class, None, None, None, 255, 0, None))
+            t += bucket
+        if rows:
+            self.conn.executemany(
+                """
+                INSERT INTO session_points
+                    (session_id, ts, sleep_state, epoch_class, resp_rpm, hrt_bpm, variance, ts_code, frame_code, battery_pct)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+    def _try_auto_stitch_previous(self, placed_at: float, battery_pct: Optional[float]) -> bool:
+        """If the previous crib session ended recently (e.g. Babysense Standby hardware dropout
+        during motionless sleep), reopen and continue it instead of splitting into two sessions."""
+        max_gap = float(self.settings.get("auto_stitch_gap_sec", 900))
+        if max_gap <= 0:
+            return False
+        prev = self.conn.execute(
+            """
+            SELECT * FROM sleep_sessions
+            WHERE status = 'completed' AND source = 'crib' AND removed_at IS NOT NULL
+            ORDER BY removed_at DESC LIMIT 1
+            """
+        ).fetchone()
+        if not prev:
+            return False
+        gap = placed_at - float(prev["removed_at"])
+        if gap < 0 or gap > max_gap:
+            return False
+
+        last_pt = self.conn.execute(
+            "SELECT * FROM session_points WHERE session_id = ? ORDER BY ts DESC LIMIT 1",
+            (prev["id"],),
+        ).fetchone()
+        ended_asleep = bool(last_pt and last_pt["sleep_state"] == "asleep")
+        is_night = _is_night_session(dict(prev))
+        if not (ended_asleep or is_night):
+            return False
+
+        # Reopen previous session
+        if ended_asleep:
+            self._insert_gap_bridge_points(prev["id"], float(prev["removed_at"]), placed_at, "asleep", "sleep")
+        else:
+            self._insert_gap_bridge_points(prev["id"], float(prev["removed_at"]), placed_at, "awake", "awake")
+
+        self.conn.execute(
+            "UPDATE sleep_sessions SET status = 'active', removed_at = NULL, battery_end_pct = COALESCE(?, battery_end_pct) WHERE id = ?",
+            (battery_pct, prev["id"]),
+        )
+        self.conn.commit()
+
+        self.active_session_id = prev["id"]
+        self.placed_at = prev["placed_at"]
+        self.fell_asleep_at = prev["fell_asleep_at"]
+        self.phase = last_pt["sleep_state"] if last_pt else ("asleep" if prev["fell_asleep_at"] else "falling_asleep")
+        self.wakeups_count = prev["wakeups_count"] or 0
+        self.alarms_count = prev["alarms_count"] or 0
+        self._prev_alarm_active = False
+        self.battery_start_pct = prev["battery_start_pct"]
+        self.battery_end_pct = battery_pct if battery_pct is not None else prev["battery_end_pct"]
+        self._current_seg_start = placed_at
+        self._epoch_window.clear()
+        self._var_window.clear()
+        recent_pts = self.conn.execute(
+            "SELECT ts, epoch_class, variance FROM session_points WHERE session_id = ? ORDER BY ts DESC LIMIT 40",
+            (prev["id"],),
+        ).fetchall()
+        for rp in reversed(recent_pts):
+            self._epoch_window.append((rp["ts"], rp["epoch_class"]))
+            if isinstance(rp["variance"], (int, float)):
+                self._var_window.append(float(rp["variance"]))
+        self._reset_bucket()
+        self._invalidate_cache()
+        self._request_stream(True)
+        self._emit_event(
+            "sleep_session",
+            f"Resumed {prev['label'] or 'Sleep'} session #{prev['id']} after {_fmt_dur_short(gap)} Standby gap",
+        )
+        return True
+
     def _start_session(self, placed_at: float, battery_pct: Optional[float]):
+        if self._try_auto_stitch_previous(placed_at, battery_pct):
+            return
         hour = time.localtime(placed_at).tm_hour
         default_label = "Night Sleep" if (hour >= 19 or hour < 6) else "Nap"
         cur = self.conn.execute(
@@ -991,7 +1087,82 @@ class SleepTracker:
         self.conn.execute("DELETE FROM session_points WHERE session_id = ?", (session_id,))
         cur = self.conn.execute("DELETE FROM sleep_sessions WHERE id = ?", (session_id,))
         self.conn.commit()
+        self._invalidate_cache()
         return cur.rowcount > 0
+
+    def merge_sessions(self, session_ids: list) -> dict:
+        """Merge two or more completed crib sessions into the earliest one and rescore."""
+        clean_ids = sorted({int(x) for x in session_ids})
+        if len(clean_ids) < 2:
+            raise ValueError("Provide at least two distinct session IDs to merge")
+        placeholders = ",".join("?" for _ in clean_ids)
+        rows = self.conn.execute(
+            f"SELECT * FROM sleep_sessions WHERE id IN ({placeholders}) ORDER BY placed_at ASC",
+            clean_ids,
+        ).fetchall()
+        if len(rows) != len(clean_ids):
+            raise ValueError("One or more session IDs were not found")
+        for r in rows:
+            if r["status"] != "completed":
+                raise ValueError(f"Session #{r['id']} is still active; end it before merging")
+            if r["source"] != "crib":
+                raise ValueError(f"Session #{r['id']} is a manual nap and cannot be merged with crib telemetry")
+
+        primary = rows[0]
+        primary_id = primary["id"]
+        others = rows[1:]
+
+        # Bridge any quiet Standby gaps between consecutive sessions
+        for prev_r, next_r in zip(rows, rows[1:]):
+            prev_end = prev_r["removed_at"]
+            next_start = next_r["placed_at"]
+            if prev_end and next_start and next_start > prev_end:
+                last_pt = self.conn.execute(
+                    "SELECT sleep_state FROM session_points WHERE session_id = ? ORDER BY ts DESC LIMIT 1",
+                    (prev_r["id"],),
+                ).fetchone()
+                ended_asleep = bool(last_pt and last_pt["sleep_state"] == "asleep")
+                if ended_asleep and (next_start - prev_end) <= 1800:
+                    self._insert_gap_bridge_points(primary_id, float(prev_end), float(next_start), "asleep", "sleep")
+                elif (next_start - prev_end) <= 1800:
+                    self._insert_gap_bridge_points(primary_id, float(prev_end), float(next_start), "awake", "awake")
+
+        # Reassign all points to primary session
+        for o in others:
+            self.conn.execute(
+                "UPDATE session_points SET session_id = ? WHERE session_id = ?",
+                (primary_id, o["id"]),
+            )
+
+        final_removed_at = max(r["removed_at"] for r in rows if r["removed_at"] is not None)
+        total_alarms = sum((r["alarms_count"] or 0) for r in rows)
+        end_bat = next((r["battery_end_pct"] for r in reversed(rows) if r["battery_end_pct"] is not None), primary["battery_end_pct"])
+        notes_list = [r["notes"].strip() for r in rows if (r["notes"] or "").strip()]
+        merged_notes = " | ".join(dict.fromkeys(notes_list))[:500]
+
+        self.conn.execute(
+            """
+            UPDATE sleep_sessions SET
+                removed_at = ?,
+                alarms_count = ?,
+                battery_end_pct = ?,
+                notes = ?
+            WHERE id = ?
+            """,
+            (final_removed_at, total_alarms, end_bat, merged_notes, primary_id),
+        )
+        for o in others:
+            self.conn.execute("DELETE FROM sleep_sessions WHERE id = ?", (o["id"],))
+        self.conn.commit()
+
+        # Rescore combined points so sleep_state, latency, wakeups, and all summary metrics are consistent
+        self.rescore_session(primary_id)
+        self._invalidate_cache()
+        self._emit_event(
+            "sleep_summary",
+            f"Merged sessions {', '.join('#' + str(r['id']) for r in rows)} into #{primary_id}",
+        )
+        return self.get_session_detail(primary_id)
 
     def get_24h_stats(self, now: Optional[float] = None) -> dict:
         now = now or time.time()
@@ -1297,14 +1468,17 @@ class SleepTracker:
         for pt in pts:
             ts = pt["ts"]
             var = pt["variance"]
-            ep = self._classify_epoch(
-                var,
-                pt["ts_code"],
-                pt["frame_code"],
-                resp_rpm=pt["resp_rpm"],
-                hrt_bpm=pt["hrt_bpm"],
-                recent_vars=var_window,
-            )
+            if pt["ts_code"] == 255 and var is None and pt["epoch_class"] in ("sleep", "awake"):
+                ep = pt["epoch_class"]
+            else:
+                ep = self._classify_epoch(
+                    var,
+                    pt["ts_code"],
+                    pt["frame_code"],
+                    resp_rpm=pt["resp_rpm"],
+                    hrt_bpm=pt["hrt_bpm"],
+                    recent_vars=var_window,
+                )
             if isinstance(var, (int, float)):
                 var_window.append(float(var))
             epoch_window.append((ts, ep))
