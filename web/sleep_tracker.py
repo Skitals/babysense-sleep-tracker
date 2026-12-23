@@ -29,6 +29,7 @@ DEFAULT_SETTINGS = {
     "resleep_window_sec": 120,         # Calm window to return from awake -> asleep (2 min)
     "removal_grace_sec": 75,           # Seconds of low-rate standby/no-signal before ending session
     "auto_stitch_gap_sec": 900,        # Auto-reopen previous night/asleep session if crib sensing resumes within 15m
+    "pre_bedtime_merge_gap_sec": 3600, # Count manual sleep ending within 60m before crib Night Sleep toward Night Sleep
     "min_session_sec": 60,             # Sessions shorter than this are discarded on end
     "min_awake_only_session_sec": 600, # Discard <10m auto-crib sessions where baby never fell asleep
     "min_presence_variance": 1000.0,   # Min ADC variance in Standby to count as baby present (empty pad ~10-600)
@@ -238,7 +239,7 @@ class SleepTracker:
             if isinstance(default_v, bool):
                 val = bool(v)
             elif isinstance(default_v, int):
-                val = max(0 if k == "auto_stitch_gap_sec" else 1, int(v))
+                val = max(0 if k in ("auto_stitch_gap_sec", "pre_bedtime_merge_gap_sec") else 1, int(v))
             elif isinstance(default_v, float):
                 val = max(0.1, float(v))
             elif isinstance(default_v, str):
@@ -776,11 +777,18 @@ class SleepTracker:
         total_asleep = 0.0
         total_awake = 0.0
         mid_sleep_awake = 0.0
+        post_wake_awake = 0.0
         longest_stretch = 0.0
         current_stretch = 0.0
 
         resps, hrts, variances = [], [], []
         bucket = float(self.settings["bucket_sec"])
+
+        # Identify the final asleep point so awake time AFTER final wakeup is excluded from sleep efficiency
+        last_asleep_idx = None
+        for i, pt in enumerate(pts):
+            if pt["sleep_state"] == "asleep":
+                last_asleep_idx = i
 
         for i, pt in enumerate(pts):
             if i + 1 < len(pts):
@@ -796,7 +804,9 @@ class SleepTracker:
                     longest_stretch = current_stretch
             else:
                 total_awake += dt
-                if st == "awake":
+                if last_asleep_idx is not None and i > last_asleep_idx:
+                    post_wake_awake += dt
+                elif st == "awake":
                     mid_sleep_awake += dt
                 current_stretch = 0.0
 
@@ -813,11 +823,18 @@ class SleepTracker:
             total_asleep *= scale
             total_awake *= scale
             mid_sleep_awake *= scale
+            post_wake_awake *= scale
             longest_stretch = min(longest_stretch * scale, total_asleep)
         elif total_in_crib > 0:
             total_awake = total_in_crib
 
-        efficiency = round((total_asleep / total_in_crib) * 100.0, 1) if total_in_crib > 0 else 0.0
+        # Sleep efficiency excludes crib time spent awake after the final wakeup
+        eff_denom = max(total_asleep, total_in_crib - post_wake_awake)
+        efficiency = (
+            round(min(100.0, (total_asleep / eff_denom) * 100.0), 1)
+            if (last_asleep_idx is not None and eff_denom > 0)
+            else 0.0
+        )
         latency = (
             round(max(0.0, fell_asleep_at - placed_at), 1)
             if fell_asleep_at is not None
@@ -829,6 +846,7 @@ class SleepTracker:
             "total_asleep_sec": round(total_asleep, 1),
             "total_awake_sec": round(total_awake, 1),
             "mid_sleep_awake_sec": round(mid_sleep_awake, 1),
+            "post_wake_awake_sec": round(post_wake_awake, 1),
             "time_to_fall_asleep_sec": latency,
             "sleep_efficiency_pct": efficiency,
             "longest_sleep_stretch_sec": round(longest_stretch, 1),
@@ -1309,15 +1327,46 @@ class SleepTracker:
         total_naps = 0
         manual_naps = 0
 
-        for r in rows:
-            s = dict(r)
-            placed_dt = datetime.fromtimestamp(s["placed_at"])
-            is_night = _is_night_session(s)
+        # Pre-identify manual sleep sessions that immediately precede a crib Night Sleep
+        # (e.g. falling asleep in parent's arms and transferring to crib within pre_bedtime_merge_gap_sec).
+        sessions_list = [dict(r) for r in rows]
+        pre_bed_gap = float(self.settings.get("pre_bedtime_merge_gap_sec", 3600))
+        crib_nights = [s for s in sessions_list if s.get("source") != "manual" and _is_night_session(s)]
+        manual_night_target = {}  # manual_session_id -> paired crib_night dict
+        if pre_bed_gap > 0 and crib_nights:
+            for s in sessions_list:
+                if s.get("source") != "manual":
+                    continue
+                m_start = float(s["placed_at"])
+                m_end = float(s.get("removed_at") or m_start)
+                best_night = None
+                best_gap = None
+                for cn in crib_nights:
+                    n_start = float(cn["placed_at"])
+                    gap = n_start - m_end
+                    # Allow up to 15 min slight overlap (rounded entry times) or up to pre_bed_gap before crib placement
+                    if m_start < n_start and -900.0 <= gap <= pre_bed_gap:
+                        if best_gap is None or abs(gap) < abs(best_gap):
+                            best_gap = gap
+                            best_night = cn
+                if best_night is not None:
+                    manual_night_target[s["id"]] = best_night
 
-            # A bedtime between 12:00 AM and 4:59 AM belongs to the previous night's sleep day
-            sleep_day = placed_dt.date()
-            if is_night and placed_dt.hour < 5:
-                sleep_day = sleep_day - timedelta(days=1)
+        for s in sessions_list:
+            paired_night = manual_night_target.get(s["id"])
+            if paired_night is not None:
+                is_night = True
+                # Assign to the exact same sleep_day as the crib Night Sleep it precedes
+                n_dt = datetime.fromtimestamp(paired_night["placed_at"])
+                sleep_day = n_dt.date() - timedelta(days=1) if n_dt.hour < 5 else n_dt.date()
+                placed_dt = datetime.fromtimestamp(s["placed_at"])
+            else:
+                placed_dt = datetime.fromtimestamp(s["placed_at"])
+                is_night = _is_night_session(s)
+                # A bedtime between 12:00 AM and 4:59 AM belongs to the previous night's sleep day
+                sleep_day = placed_dt.date()
+                if is_night and placed_dt.hour < 5:
+                    sleep_day = sleep_day - timedelta(days=1)
 
             key = sleep_day.isoformat()
             if key not in day_map:
@@ -1330,9 +1379,13 @@ class SleepTracker:
 
             if is_night:
                 rec["night_asleep_sec"] += asleep_sec
-                rec["night_count"] += 1
-                if s.get("sleep_efficiency_pct") is not None:
-                    night_efficiencies.append(float(s["sleep_efficiency_pct"]))
+                if paired_night is None:
+                    rec["night_count"] += 1
+                    if s.get("sleep_efficiency_pct") is not None:
+                        night_efficiencies.append(float(s["sleep_efficiency_pct"]))
+                elif rec["night_count"] == 0:
+                    # Will be incremented when paired crib night is processed (or ensure >= 1 if crib night was outside window)
+                    pass
 
                 # Track earliest night bedtime and latest morning wakeup for this night
                 if rec["bedtime_ts"] is None or s["placed_at"] < rec["bedtime_ts"]:
@@ -1340,7 +1393,7 @@ class SleepTracker:
                     mins = placed_dt.hour * 60 + placed_dt.minute + placed_dt.second / 60.0
                     rec["bedtime_min_from_noon"] = (mins - 720.0) % 1440.0
                     rec["bedtime_str"] = _fmt_clock_12h(mins)
-                if s.get("removed_at") and (rec["wakeup_ts"] is None or s["removed_at"] > rec["wakeup_ts"]):
+                if paired_night is None and s.get("removed_at") and (rec["wakeup_ts"] is None or s["removed_at"] > rec["wakeup_ts"]):
                     rec["wakeup_ts"] = s["removed_at"]
                     wdt = datetime.fromtimestamp(s["removed_at"])
                     wmins = wdt.hour * 60 + wdt.minute + wdt.second / 60.0

@@ -783,6 +783,11 @@
           <small>Automatically continue the previous night/asleep session if sensing resumes within this window (default 900s = 15 min; 0 disables).</small>
         </div>
         <div class="field">
+          <label for="cfg_pre_bedtime_merge_gap_sec">Pre-Bedtime Manual Sleep Window (seconds)</label>
+          <input type="number" id="cfg_pre_bedtime_merge_gap_sec" min="0" max="7200" />
+          <small>Count out-of-crib manual sleep ending within this window before crib Night Sleep toward Night Sleep &amp; Bedtime instead of as a nap (default 3600s = 60 min).</small>
+        </div>
+        <div class="field">
           <label for="cfg_min_session_sec">Minimum Session Length (seconds)</label>
           <input type="number" id="cfg_min_session_sec" min="10" max="600" />
           <small>Shorter sessions are automatically discarded as brief tests/pickups (default 60s).</small>
@@ -897,6 +902,7 @@
           <button type="button" class="chip-btn" onclick="document.getElementById('napLabelInput').value='Stroller Nap'">Stroller Nap</button>
           <button type="button" class="chip-btn" onclick="document.getElementById('napLabelInput').value='Car Nap'">Car Nap</button>
           <button type="button" class="chip-btn" onclick="document.getElementById('napLabelInput').value='Contact Nap'">Contact Nap</button>
+          <button type="button" class="chip-btn" onclick="document.getElementById('napLabelInput').value='Night Sleep'">Night Sleep</button>
         </div>
       </div>
       <div class="field">
@@ -1718,6 +1724,29 @@ function render(s) {
 }
 
 /* ================= SUMMARIES TAB ================= */
+function findPairedNightSleep(s) {
+  if (!s || s.source !== 'manual') return null;
+  const maxGap = (currentState && currentState.sleep && currentState.sleep.settings && currentState.sleep.settings.pre_bedtime_merge_gap_sec != null)
+    ? Number(currentState.sleep.settings.pre_bedtime_merge_gap_sec) : 3600;
+  if (maxGap <= 0) return null;
+  const mStart = s.placed_at || 0;
+  const mEnd = s.removed_at || mStart;
+  let best = null, bestGap = Infinity;
+  for (const o of sessionsCache) {
+    if (o.source === 'manual') continue;
+    const lbl = (o.label || '').toLowerCase();
+    const hr = new Date((o.placed_at || 0) * 1000).getHours();
+    const isNight = lbl.includes('night') || lbl.includes('bed') || (!lbl.includes('nap') && (hr >= 18 || hr < 5));
+    if (!isNight) continue;
+    const gap = (o.placed_at || 0) - mEnd;
+    if (mStart < (o.placed_at || 0) && gap >= -900 && gap <= maxGap && Math.abs(gap) < bestGap) {
+      bestGap = Math.abs(gap);
+      best = o;
+    }
+  }
+  return best;
+}
+
 async function loadSessions() {
   try {
     const res = await fetch('/api/sessions');
@@ -1742,16 +1771,17 @@ async function loadSessions() {
     listEl.innerHTML = sessionsCache.map(s => {
       const isActive = s.status === 'active';
       const isManual = s.source === 'manual';
+      const pairedNight = isManual ? findPairedNightSleep(s) : null;
       const badge = isActive
         ? `<span class="badge badge-green">Live</span>`
         : isManual
-          ? `<span class="badge badge-amber">Manual</span>`
+          ? (pairedNight ? `<span class="badge badge-indigo">Pre-Bedtime</span>` : `<span class="badge badge-amber">Manual</span>`)
           : `<span class="badge badge-indigo">${s.sleep_efficiency_pct ?? 0}% eff</span>`;
       const range = isActive
         ? `${fmtDateTime(s.placed_at)} → Now`
         : `${fmtDateTime(s.placed_at)} → ${fmtTime(s.removed_at)}`;
       const statsRow = isManual
-        ? `<span>&#128164; <strong>${fmtDurShort(s.total_asleep_sec)}</strong></span><span>Out of crib</span>`
+        ? `<span>&#128164; <strong>${fmtDurShort(s.total_asleep_sec)}</strong></span><span>${pairedNight ? `Night Sleep (#${pairedNight.id})` : 'Out of crib'}</span>`
         : `<span>&#128164; <strong>${fmtDurShort(s.total_asleep_sec)}</strong></span>
            <span>&#9201; Onset: ${s.time_to_fall_asleep_sec != null ? fmtDurShort(s.time_to_fall_asleep_sec) : '—'}</span>
            <span>&#128064; ${s.wakeups_count ?? 0} wakes</span>`;
@@ -1798,13 +1828,14 @@ function renderSessionDetail(s) {
   const pane = document.getElementById('sessionDetailPane');
 
   if (isManual) {
+    const pairedNight = findPairedNightSleep(s);
     pane.innerHTML = `
       <div class="card">
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:10px;">
           <div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <h2 style="font-size:1.15rem;">${s.label || 'Nap'} #${s.id}</h2>
-              <span class="badge badge-amber">Manual &middot; Out of Crib</span>
+              <span class="badge ${pairedNight ? 'badge-indigo' : 'badge-amber'}">${pairedNight ? 'Manual &middot; Counted Toward Night Sleep' : 'Manual &middot; Out of Crib'}</span>
             </div>
             <div class="card-meta" style="margin-top:4px;">
               Started: <strong style="color:var(--text)">${fmtDateTime(s.placed_at)}</strong>
@@ -1839,7 +1870,9 @@ function renderSessionDetail(s) {
           </div>
         </div>
         <div class="card-meta" style="margin-top:14px;">
-          Logged out of crib — included in your 24h, Weekly, and Monthly sleep summaries. No crib sensor graphs recorded.
+          ${pairedNight
+            ? `Ended shortly before Night Sleep #${pairedNight.id} — automatically counted toward Night Sleep &amp; Bedtime (not as a daytime nap) in Weekly &amp; Monthly summaries.`
+            : `Logged out of crib — included in your 24h, Weekly, and Monthly sleep summaries. No crib sensor graphs recorded.`}
         </div>
       </div>
     `;
@@ -2367,7 +2400,7 @@ async function loadSettingsForm() {
     const res = await fetch('/api/settings');
     const cfg = await res.json();
     ['crib_detect_sec','onset_window_sec','awake_window_sec','resleep_window_sec',
-     'removal_grace_sec','auto_stitch_gap_sec','min_session_sec','motion_sleep_threshold','motion_awake_threshold'].forEach(k => {
+     'removal_grace_sec','auto_stitch_gap_sec','pre_bedtime_merge_gap_sec','min_session_sec','motion_sleep_threshold','motion_awake_threshold'].forEach(k => {
       const el = document.getElementById('cfg_' + k);
       if (el && cfg[k] != null) el.value = cfg[k];
     });
@@ -2385,6 +2418,7 @@ async function saveSettings() {
     resleep_window_sec: Number(document.getElementById('cfg_resleep_window_sec').value),
     removal_grace_sec: Number(document.getElementById('cfg_removal_grace_sec').value),
     auto_stitch_gap_sec: Number(document.getElementById('cfg_auto_stitch_gap_sec').value),
+    pre_bedtime_merge_gap_sec: Number(document.getElementById('cfg_pre_bedtime_merge_gap_sec').value),
     min_session_sec: Number(document.getElementById('cfg_min_session_sec').value),
     motion_sleep_threshold: Number(document.getElementById('cfg_motion_sleep_threshold').value),
     motion_awake_threshold: Number(document.getElementById('cfg_motion_awake_threshold').value),

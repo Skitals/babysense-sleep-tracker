@@ -445,6 +445,68 @@ def test_auto_stitch_and_merge_sessions():
         print("PASS: Standby auto-stitch + manual merge_sessions test OK!")
 
 
+def test_post_wake_efficiency_and_pre_bedtime_manual_sleep():
+    from datetime import datetime
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "test_eff_prebed.db"
+        tracker = SleepTracker(db_path=db)
+
+        # 1. Sleep efficiency must exclude awake time in crib AFTER the final wakeup
+        t = 1_700_000_000.0
+        # 2 min awake onset -> 10 min asleep -> 8 min awake in crib after final wakeup (total 20m in crib)
+        for _ in range(120):
+            tracker.ingest_sample(t, 2, 1, 2, 0, 1_200_000.0, 34.0, 128.0, 90.0, 13500.0)
+            t += 1
+        for _ in range(600):
+            tracker.ingest_sample(t, 2, 1, 0, 0, 20_000.0, 26.0, 100.0, 90.0, 13500.0)
+            t += 1
+        for _ in range(480):  # 8 min playing awake after final wakeup before pickup
+            tracker.ingest_sample(t, 2, 1, 2, 0, 1_500_000.0, 35.0, 132.0, 90.0, 13500.0)
+            t += 1
+        for _ in range(4):    # removed from crib
+            tracker.ingest_sample(t, 2, 0, 0, 0, 0.0, 0.0, 0.0, 90.0, 0.0)
+            t += 40
+
+        s = tracker.list_sessions()[0]
+        # Old efficiency would be ~10/20 = 50%. Excluding 8m post-wake -> ~10/12 = ~83%!
+        assert s["sleep_efficiency_pct"] >= 78.0, f"Expected efficiency excluding post-wake >= 78%, got {s['sleep_efficiency_pct']}%"
+        assert s["total_awake_sec"] >= 500, "Total awake should still reflect full awake time in crib"
+
+        # 2. Pre-bedtime manual sleep (20:30->21:30, 60m) followed 15m later by Night Sleep (21:45->07:45, 8h asleep)
+        #    should count toward Night Sleep & Bedtime (8:30 PM), NOT as a daytime nap!
+        db2 = Path(tmp) / "test_prebed_period.db"
+        tr2 = SleepTracker(db_path=db2)
+        anchor = datetime(2026, 12, 22, 14, 0, 0).timestamp()
+
+        # Daytime nap: Dec 20 14:00->15:00 (60m) -> MUST stay a Nap
+        tr2.add_manual_nap(datetime(2026, 12, 20, 14, 0, 0).timestamp(), 3600, label="Contact Nap")
+        # Pre-bedtime contact sleep: Dec 20 20:30->21:30 (60m), 15m before Night Sleep -> MUST merge into Night Sleep!
+        tr2.add_manual_nap(datetime(2026, 12, 20, 20, 30, 0).timestamp(), 3600, label="Contact Nap")
+        # Crib Night Sleep: Dec 20 21:45 -> Dec 21 07:45 (8h asleep)
+        n_start = datetime(2026, 12, 20, 21, 45, 0).timestamp()
+        n_end = datetime(2026, 12, 21, 7, 45, 0).timestamp()
+        tr2.conn.execute(
+            """
+            INSERT INTO sleep_sessions (
+                status, source, label, notes, placed_at, fell_asleep_at, removed_at,
+                total_in_crib_sec, total_asleep_sec, total_awake_sec, sleep_efficiency_pct
+            ) VALUES ('completed', 'crib', 'Night Sleep', '', ?, ?, ?, 36000, 28800, 7200, 80.0)
+            """,
+            (n_start, n_start + 600, n_end),
+        )
+        tr2.conn.commit()
+
+        wk = tr2.get_period_summary(period="weekly", offset=0, now=anchor)
+        assert wk["total_naps"] == 1, f"Expected only 1 daytime nap (pre-bedtime excluded), got {wk['total_naps']}"
+        assert wk["days_with_night"] == 1
+        assert wk["avg_bedtime_str"] == "8:30 PM", f"Expected bedtime 8:30 PM from pre-bedtime sleep, got {wk['avg_bedtime_str']}"
+        # Night sleep = 8h crib + 1h pre-bedtime = 9h (32400s)
+        assert wk["avg_night_sleep_sec"] == 32400.0, f"Expected 9h night sleep, got {wk['avg_night_sleep_sec']}"
+        # Daily sleep = 9h night + 1h afternoon nap = 10h (36000s)
+        assert wk["avg_daily_sleep_sec"] == 36000.0, f"Expected 10h daily sleep, got {wk['avg_daily_sleep_sec']}"
+        print(f"PASS: post-wake efficiency ({s['sleep_efficiency_pct']}%) + pre-bedtime night sleep merge OK!")
+
+
 if __name__ == "__main__":
     test_full_sleep_session()
     test_position_invariant_sleep_and_rescore()
@@ -452,3 +514,4 @@ if __name__ == "__main__":
     test_manual_naps_and_period_summaries()
     test_empty_crib_vibration_rejection()
     test_auto_stitch_and_merge_sessions()
+    test_post_wake_efficiency_and_pre_bedtime_manual_sleep()
